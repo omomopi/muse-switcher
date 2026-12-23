@@ -1,0 +1,112 @@
+# 放進 Fork 的 .github/workflows/selfbuild-windows.yml
+# 建置釘版上游 commit a6b1ff9（v1.9.5，已審查），套第一＋第二級 patch 後建 Windows 安裝包。
+# 推送自建包檔案到 main 即自動觸發，也可手動 Run workflow。
+name: Self-build Windows (tier1+tier2 patches)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "apply-tier1-patches.ps1"
+      - "apply-tier2-patches.ps1"
+      - "dpapi_store.rs"
+      - ".github/workflows/selfbuild-windows.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout fork (patch scripts)
+        uses: actions/checkout@v4
+
+      - name: Checkout pinned upstream v1.9.5 (audited commit)
+        uses: actions/checkout@v4
+        with:
+          repository: lucaisgrowing/muse-switcher
+          ref: a6b1ff9b17a03cd69f7355a8f4bcc374b413467a
+          path: pinned
+
+      - name: Apply tier-1 + tier-2 hardening patches
+        shell: pwsh
+        run: |
+          Copy-Item apply-tier1-patches.ps1, apply-tier2-patches.ps1, dpapi_store.rs -Destination pinned
+          Set-Location pinned
+          ./apply-tier1-patches.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./apply-tier2-patches.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: pinned/package-lock.json
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust build cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: pinned/windows/src-tauri
+
+      - name: Install dependencies, run audit gate and tests, build UI
+        shell: pwsh
+        working-directory: pinned
+        run: |
+          $ErrorActionPreference = "Stop"
+          npm ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run audit:gate
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run typecheck
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run build:ui
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run build:mobile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Generate Cargo.lock for pinning and run Rust tests
+        shell: pwsh
+        working-directory: pinned/windows/src-tauri
+        run: |
+          cargo generate-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --all-targets --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Windows NSIS installer
+        shell: pwsh
+        working-directory: pinned/windows
+        run: |
+          npx --yes @tauri-apps/cli@2 build --bundles nsis
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package installer and checksum
+        shell: pwsh
+        run: |
+          $ver = (node -p "require('./pinned/package.json').version").Trim()
+          $exe = Get-ChildItem -Path "pinned/windows/src-tauri/target/release/bundle/nsis" -Filter "*-setup.exe" | Select-Object -First 1
+          if (-not $exe) { throw "NSIS installer not found" }
+          New-Item -ItemType Directory -Force -Path "dist-windows" | Out-Null
+          $outName = "Muse-Switcher-Selfbuild-$ver-Windows-x64-setup.exe"
+          $outPath = Join-Path "dist-windows" $outName
+          Copy-Item -Path $exe.FullName -Destination $outPath -Force
+          $hash = (Get-FileHash -Path $outPath -Algorithm SHA256).Hash.ToLower()
+          "$hash  $outName" | Out-File -FilePath "$outPath.sha256" -Encoding ascii -NoNewline
+          Copy-Item "pinned/windows/src-tauri/Cargo.lock" "dist-windows/Cargo.lock" -Force
+          Write-Host "SHA256: $hash"
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: muse-switcher-selfbuild-windows-x64
+          path: dist-windows/*
+          if-no-files-found: error
