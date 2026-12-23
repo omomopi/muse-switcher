@@ -33,12 +33,34 @@ jobs:
       - name: Apply tier-1 + tier-2 hardening patches
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           Copy-Item apply-tier1-patches.ps1, apply-tier2-patches.ps1, dpapi_store.rs -Destination pinned
           Set-Location pinned
-          ./apply-tier1-patches.ps1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ./apply-tier2-patches.ps1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          try {
+            # 注意：.ps1 成功不會設定 $LASTEXITCODE（維持 $null），不可用
+            # if ($LASTEXITCODE -ne 0) 判斷，否則成功也會被誤判失敗。
+            ./apply-tier1-patches.ps1
+            ./apply-tier2-patches.ps1
+            # 套用後驗證關鍵標記都在，避免部分套用卻繼續建置
+            $checks = @(
+              @{ Path = "windows/src-tauri/src/models.rs";  Marker = "auto_approve = false" },
+              @{ Path = "windows/src-tauri/src/models.rs";  Marker = "dpapi_store::encode_store" },
+              @{ Path = "windows/src-tauri/src/lib.rs";     Marker = "mod dpapi_store;" },
+              @{ Path = "windows/src-tauri/src/manager.rs"; Marker = "append_approval_log" },
+              @{ Path = "src/renderer/main.ts";             Marker = "shellRisk" }
+            )
+            foreach ($c in $checks) {
+              $content = Get-Content -Raw -Encoding UTF8 $c.Path
+              if (-not $content.Contains($c.Marker)) {
+                throw "Patch verification failed: $($c.Marker) not found in $($c.Path)"
+              }
+            }
+            Write-Host "All patch markers verified."
+          } catch {
+            # 錯誤寫進 annotation，未登入也能從 run 頁面看到失敗的 patch 標籤
+            Write-Host "::error::Patch failed: $($_.Exception.Message)"
+            throw
+          }
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
