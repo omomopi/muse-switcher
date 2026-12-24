@@ -5,12 +5,12 @@ $ErrorActionPreference = "Stop"
 
 function Replace-Once($path, $old, $new, $label) {
   # 正規化換行：Windows runner checkout 可能把源碼轉成 CRLF，與腳本內 LF 多行錨點失配
-  $text = (Get-Content -Raw -Encoding UTF8 $path) -replace "`r`n", "`n" -replace "`r", "`n"
+  $text = ([System.IO.File]::ReadAllText((Resolve-Path $path).Path, [System.Text.Encoding]::UTF8)) -replace "`r`n", "`n" -replace "`r", "`n"
   $old = $old -replace "`r`n", "`n" -replace "`r", "`n"
   $new = $new -replace "`r`n", "`n" -replace "`r", "`n"
   $count = ([regex]::Matches($text, [regex]::Escape($old))).Count
   if ($count -ne 1) { throw "[$label] 在 $path 命中 $count 次（應為 1），上游可能已改版，停止套用" }
-  Set-Content -Encoding UTF8 -NoNewline $path ($text.Replace($old, $new))
+  [System.IO.File]::WriteAllText((Resolve-Path $path).Path, $text.Replace($old, $new), (New-Object System.Text.UTF8Encoding $false))
   Write-Host "OK $label"
 }
 
