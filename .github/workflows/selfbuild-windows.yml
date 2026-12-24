@@ -50,7 +50,7 @@ jobs:
               @{ Path = "src/renderer/main.ts";             Marker = "shellRisk" }
             )
             foreach ($c in $checks) {
-              $content = Get-Content -Raw -Encoding UTF8 $c.Path
+              $content = [System.IO.File]::ReadAllText((Resolve-Path $c.Path).Path, [System.Text.Encoding]::UTF8)
               if (-not $content.Contains($c.Marker)) {
                 throw "Patch verification failed: $($c.Marker) not found in $($c.Path)"
               }
@@ -122,7 +122,7 @@ jobs:
           $outPath = Join-Path "dist-windows" $outName
           Copy-Item -Path $exe.FullName -Destination $outPath -Force
           $hash = (Get-FileHash -Path $outPath -Algorithm SHA256).Hash.ToLower()
-          "$hash  $outName" | Out-File -FilePath "$outPath.sha256" -Encoding ascii -NoNewline
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "$outPath.sha256"), "$hash  $outName", [System.Text.Encoding]::ASCII)
           Copy-Item "pinned/windows/src-tauri/Cargo.lock" "dist-windows/Cargo.lock" -Force
           Write-Host "SHA256: $hash"
 
