@@ -1,7 +1,17 @@
 # 放進 Fork 的 .github/workflows/selfbuild-windows.yml
-# 建置釘版上游 commit a6b1ff9（v1.9.5，已審查），套第一＋第二級 patch 後建 Windows 安裝包。
+# 建置釘版上游 commit a6b1ff9（v1.9.5，已審查），套第一＋第二＋第三級 patch 後建 Windows 安裝包。
 # 推送自建包檔案到 main 即自動觸發，也可手動 Run workflow。
-name: Self-build Windows (tier1+tier2 patches)
+#
+# 第三級修復（2026-12-31）：全鏈釘版——
+# - 所有 actions 釘 commit SHA（註解標原 tag，2026-12-31 以 git ls-remote 查得）
+# - Rust toolchain 釘 1.100.1（run #7 成功建置當時 stable；1.101.0 於 2026-12-24 發布）
+# - Tauri CLI 釘 2.12.6（對齊 Cargo.toml 的 tauri crate 2.12；package.json 無此依賴）
+# - Node 釘 20.19.5
+# - Cargo.lock：fork 根目錄有 Cargo.lock 就複製進釘版樹並全程 --locked；
+#   沒有（首次 tier3 建置）則產生一份並隨 artifact 帶出，須把該 Cargo.lock
+#   提交回 fork 根目錄，之後的建置才算全鏈釘版；bootstrap 那次的成品
+#   crate 版本仍是浮動解析，不要當最終版使用（見 README-tier3修復說明.md）。
+name: Self-build Windows (tier1+tier2+tier3 patches)
 
 on:
   workflow_dispatch:
@@ -10,7 +20,9 @@ on:
     paths:
       - "apply-tier1-patches.ps1"
       - "apply-tier2-patches.ps1"
+      - "apply-tier3-patches.ps1"
       - "dpapi_store.rs"
+      - "Cargo.lock"
       - ".github/workflows/selfbuild-windows.yml"
 
 permissions:
@@ -21,33 +33,38 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout fork (patch scripts)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Checkout pinned upstream v1.9.5 (audited commit)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: lucaisgrowing/muse-switcher
           ref: a6b1ff9b17a03cd69f7355a8f4bcc374b413467a
           path: pinned
 
-      - name: Apply tier-1 + tier-2 hardening patches
+      - name: Apply tier-1 + tier-2 + tier-3 hardening patches
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          Copy-Item apply-tier1-patches.ps1, apply-tier2-patches.ps1, dpapi_store.rs -Destination pinned
+          Copy-Item apply-tier1-patches.ps1, apply-tier2-patches.ps1, apply-tier3-patches.ps1, dpapi_store.rs -Destination pinned
           Set-Location pinned
           try {
             # 注意：.ps1 成功不會設定 $LASTEXITCODE（維持 $null），不可用
             # if ($LASTEXITCODE -ne 0) 判斷，否則成功也會被誤判失敗。
             ./apply-tier1-patches.ps1
             ./apply-tier2-patches.ps1
+            ./apply-tier3-patches.ps1
             # 套用後驗證關鍵標記都在，避免部分套用卻繼續建置
             $checks = @(
               @{ Path = "windows/src-tauri/src/models.rs";  Marker = "auto_approve = false" },
-              @{ Path = "windows/src-tauri/src/models.rs";  Marker = "dpapi_store::encode_store" },
+              @{ Path = "windows/src-tauri/src/models.rs";  Marker = "pl.enabled = false" },
+              @{ Path = "windows/src-tauri/src/models.rs";  Marker = "DPAPI 加密失敗" },
               @{ Path = "windows/src-tauri/src/lib.rs";     Marker = "mod dpapi_store;" },
               @{ Path = "windows/src-tauri/src/manager.rs"; Marker = "append_approval_log" },
-              @{ Path = "src/renderer/main.ts";             Marker = "shellRisk" }
+              @{ Path = "windows/src-tauri/src/manager.rs"; Marker = "let auto_enabled = false" },
+              @{ Path = "windows/src-tauri/src/manager.rs"; Marker = "自建版已鎖定自動批准" },
+              @{ Path = "windows/src-tauri/src/manager.rs"; Marker = "program={} len={}" },
+              @{ Path = "src/renderer/main.ts";             Marker = "invoke-expression" }
             )
             foreach ($c in $checks) {
               $content = [System.IO.File]::ReadAllText((Resolve-Path $c.Path).Path, [System.Text.Encoding]::UTF8)
@@ -62,18 +79,20 @@ jobs:
             throw
           }
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - name: Setup Node.js (pinned)
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: "20"
+          node-version: "20.19.5"
           cache: "npm"
           cache-dependency-path: pinned/package-lock.json
 
-      - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
+      - name: Setup Rust (pinned toolchain)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.100.1"
 
       - name: Rust build cache
-        uses: swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: pinned/windows/src-tauri
 
@@ -95,20 +114,29 @@ jobs:
           npm run build:mobile
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Generate Cargo.lock for pinning and run Rust tests
+      - name: Cargo.lock (pinned if present, bootstrap-generate if absent) and Rust tests
         shell: pwsh
-        working-directory: pinned/windows/src-tauri
         run: |
-          cargo generate-lockfile
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $ErrorActionPreference = "Stop"
+          if (Test-Path "Cargo.lock") {
+            Copy-Item "Cargo.lock" "pinned/windows/src-tauri/Cargo.lock" -Force
+            Write-Host "Using pinned Cargo.lock from fork root."
+          } else {
+            Write-Host "::warning::Fork root has no Cargo.lock; generating one (bootstrap). Commit the artifact Cargo.lock back to the fork root, then rebuild for a fully pinned build."
+            Set-Location "pinned/windows/src-tauri"
+            cargo generate-lockfile
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Set-Location "../../.."
+          }
+          Set-Location "pinned/windows/src-tauri"
           cargo test --all-targets --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Build Windows NSIS installer
+      - name: Build Windows NSIS installer (pinned Tauri CLI)
         shell: pwsh
         working-directory: pinned/windows
         run: |
-          npx --yes @tauri-apps/cli@2 build --bundles nsis
+          npx --yes @tauri-apps/cli@2.12.6 build --bundles nsis -- --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package installer and checksum
@@ -127,7 +155,7 @@ jobs:
           Write-Host "SHA256: $hash"
 
       - name: Upload installer artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: muse-switcher-selfbuild-windows-x64
           path: dist-windows/*
